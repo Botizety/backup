@@ -20,16 +20,21 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Callable
 
 
 class TaskState(Enum):
-    """Exploit task execution states."""
+    """Exploit task execution states"""
     PLANNED = "PLANNED"
     EXECUTING = "EXECUTING"
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
     ABORTED = "ABORTED"
+
+
+# Risk scoring weights (centralized configuration)
+ATTACK_SURFACE_WEIGHTS = {'Network': 1.0, 'Adjacent': 0.7, 'Local': 0.4, 'Physical': 0.2}
+AUTOMATION_WEIGHTS = {True: 1.0, False: 0.3}
 
 
 @dataclass
@@ -40,14 +45,14 @@ class ExploitTask:
     Fields:
         task_id: Unique UUID for task tracking
         finding_id: SHA-1 hash from parser.py (links to original finding)
-        state: Current execution state (PLANNED/EXECUTING/SUCCEEDED/FAILED/ABORTED)
+        state: Current execution state
         attempts: Number of execution attempts
         script_path: Path to exploit script (if generated)
         target: Target specification (host:port)
         config: Configuration dict for exploit parameters
         risk_score: Calculated risk score (CVSS × surface_weight × automation_weight)
-        priority: Task priority (higher = more urgent, defaults to risk_score)
-        max_attempts: Maximum allowed attempts (default: 3)
+        priority: Task priority (defaults to risk_score)
+        max_attempts: Maximum allowed attempts
         timestamps: Dict of state transition timestamps
         error_message: Last error message (if FAILED)
     """
@@ -59,59 +64,38 @@ class ExploitTask:
     target: str = ""
     config: Dict[str, Any] = field(default_factory=dict)
     risk_score: float = 0.0
-    priority: float = 0.0  # Higher = more urgent (defaults to risk_score)
-    max_attempts: int = 3  # Configurable attempt limit
+    priority: float = 0.0
+    max_attempts: int = 3
     timestamps: Dict[str, str] = field(default_factory=dict)
     error_message: Optional[str] = None
-    
+
     def __post_init__(self):
-        """Initialize timestamps and priority on creation."""
+        """Initialize timestamps and priority on creation"""
         if not self.timestamps:
             self.timestamps = {"created": datetime.now().isoformat()}
-        # Default priority to risk_score if not explicitly set
         if self.priority == 0.0 and self.risk_score > 0.0:
             self.priority = self.risk_score
-    
+
     def update_state(self, new_state: TaskState, error: Optional[str] = None) -> None:
-        """
-        Update task state and record timestamp.
-        
-        Args:
-            new_state: New TaskState to transition to
-            error: Error message (if transitioning to FAILED)
-        """
+        """Update task state and record timestamp"""
         self.state = new_state
         self.timestamps[new_state.value.lower()] = datetime.now().isoformat()
-        
         if new_state == TaskState.FAILED and error:
             self.error_message = error
-    
+
     def increment_attempts(self) -> None:
-        """Increment attempt counter."""
+        """Increment attempt counter"""
         self.attempts += 1
-    
+
     def to_dict(self) -> Dict[str, Any]:
-        """
-        Convert to dictionary for JSON serialization.
-        
-        Returns:
-            Dictionary with all task fields (state converted to string)
-        """
+        """Convert to dictionary for JSON serialization"""
         data = asdict(self)
         data['state'] = self.state.value
         return data
-    
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ExploitTask':
-        """
-        Create ExploitTask from dictionary.
-        
-        Args:
-            data: Dictionary with task fields
-            
-        Returns:
-            ExploitTask instance
-        """
+        """Create ExploitTask from dictionary"""
         data_copy = data.copy()
         if 'state' in data_copy:
             data_copy['state'] = TaskState(data_copy['state'])
@@ -120,255 +104,95 @@ class ExploitTask:
 
 def compute_risk_score(finding: Dict[str, Any]) -> float:
     """
-    Calculate risk score for a vulnerability finding.
-    
-    Formula: r(f) = cvss × w_surface × w_auto
-    
-    Where:
-    - cvss: CVSS base score (0.0-10.0)
-    - w_surface: Attack surface weight based on attack_vector
-        * Network: 1.0 (remotely accessible)
-        * Adjacent: 0.7 (requires adjacent network)
-        * Local: 0.4 (requires local access)
-        * Physical: 0.2 (requires physical access)
-    - w_auto: Automation feasibility weight
-        * Automatable (automation_candidate=True): 1.0
-        * Manual (automation_candidate=False): 0.3
-    
-    Args:
-        finding: Dictionary with cvss, attack_vector, automation_candidate
-        
-    Returns:
-        Risk score (0.0-10.0)
+    Calculate risk score: r(f) = cvss × w_surface × w_auto
+
+    Returns risk score (0.0-10.0)
     """
     cvss = finding.get('cvss') or 0.0
     attack_vector = finding.get('attack_vector', 'Local')
     automation_candidate = finding.get('automation_candidate', False)
-    
-    # Attack surface weights
-    surface_weights = {
-        'Network': 1.0,
-        'Adjacent': 0.7,
-        'Local': 0.4,
-        'Physical': 0.2
-    }
-    w_surface = surface_weights.get(attack_vector, 0.4)
-    
-    # Automation weights
-    w_auto = 1.0 if automation_candidate else 0.3
-    
-    # Calculate risk score
-    risk_score = cvss * w_surface * w_auto
-    
-    return round(risk_score, 2)
+
+    w_surface = ATTACK_SURFACE_WEIGHTS.get(attack_vector, 0.4)
+    w_auto = AUTOMATION_WEIGHTS[automation_candidate]
+
+    return round(cvss * w_surface * w_auto, 2)
 
 
 def create_exploit_task(finding: Dict[str, Any], max_attempts: int = 3,
                        priority: Optional[float] = None) -> ExploitTask:
-    """
-    Create an ExploitTask from a feasible vulnerability finding.
-
-    Args:
-        finding: Dictionary with enriched vulnerability data
-        max_attempts: Maximum retry attempts (default: 3)
-        priority: Task priority (defaults to risk_score if not provided)
-
-    Returns:
-        ExploitTask initialized with PLANNED state
-    """
-    task_id = str(uuid.uuid4())
-    finding_id = finding.get('finding_id', 'unknown')
-    
-    # Build target string
-    host_ip = finding.get('host_ip', 'unknown')
-    port = finding.get('port', 0)
-    target = f"{host_ip}:{port}"
-    
-    # Calculate risk score
-    risk_score = compute_risk_score(finding)
-    
-    # Build config dict with exploit parameters
-    config = {
-        'host_ip': host_ip,
-        'port': port,
-        'service': finding.get('service', 'unknown'),
-        'cvss': finding.get('cvss'),
-        'cve': finding.get('cve'),
-        'severity_bucket': finding.get('severity_bucket'),
-        'attack_vector': finding.get('attack_vector'),
-        'vuln_component': finding.get('vuln_component'),
-        'title': finding.get('title')
-    }
-    
+    """Create an ExploitTask from a feasible vulnerability finding"""
     return ExploitTask(
-        task_id=task_id,
-        finding_id=finding_id,
+        task_id=str(uuid.uuid4()),
+        finding_id=finding.get('finding_id', 'unknown'),
         state=TaskState.PLANNED,
-        target=target,
-        config=config,
-        risk_score=risk_score,
-        priority=priority if priority is not None else risk_score,
+        target=f"{finding.get('host_ip', 'unknown')}:{finding.get('port', 0)}",
+        config={
+            'host_ip': finding.get('host_ip', 'unknown'),
+            'port': finding.get('port', 0),
+            'service': finding.get('service', 'unknown'),
+            'cvss': finding.get('cvss'),
+            'cve': finding.get('cve'),
+            'severity_bucket': finding.get('severity_bucket'),
+            'attack_vector': finding.get('attack_vector'),
+            'vuln_component': finding.get('vuln_component'),
+            'title': finding.get('title')
+        },
+        risk_score=compute_risk_score(finding),
+        priority=priority if priority is not None else compute_risk_score(finding),
         max_attempts=max_attempts
     )
 
 
 def initialize_tasks(feasible_findings: List[Dict[str, Any]]) -> List[ExploitTask]:
-    """
-    Convert feasible findings to ExploitTasks.
-
-    Args:
-        feasible_findings: List of vulnerability findings deemed feasible
-
-    Returns:
-        List of ExploitTask objects sorted by priority (descending)
-    """
+    """Convert feasible findings to ExploitTasks sorted by priority (descending)"""
     tasks = [create_exploit_task(finding) for finding in feasible_findings]
+    return sorted(tasks, key=lambda t: t.priority, reverse=True)
 
-    # Sort by priority (highest first)
-    tasks.sort(key=lambda t: t.priority, reverse=True)
 
-    return tasks
+# Unified task filtering function
+def filter_tasks(tasks: List[ExploitTask], predicate: Callable[[ExploitTask], bool]) -> List[ExploitTask]:
+    """Generic task filtering with priority sorting"""
+    return sorted([t for t in tasks if predicate(t)], key=lambda t: t.priority, reverse=True)
 
 
 def sort_tasks_by_priority(tasks: List[ExploitTask]) -> List[ExploitTask]:
-    """
-    Sort tasks by priority (highest first).
-
-    This is the recommended way to order tasks for execution.
-    Priority defaults to risk_score but can be customized.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        Sorted list (highest priority first)
-    """
+    """Sort tasks by priority (highest first)"""
     return sorted(tasks, key=lambda t: t.priority, reverse=True)
 
 
 def should_retry_task(task: ExploitTask) -> bool:
-    """
-    Check if a task should be retried based on attempt limit.
-
-    A task should be retried if:
-    1. It's in FAILED state
-    2. Number of attempts is less than max_attempts
-
-    Args:
-        task: ExploitTask to check
-
-    Returns:
-        True if task should be retried, False otherwise
-    """
+    """Check if a task should be retried based on attempt limit"""
     return task.state == TaskState.FAILED and task.attempts < task.max_attempts
 
 
 def get_retryable_tasks(tasks: List[ExploitTask]) -> List[ExploitTask]:
-    """
-    Filter tasks that can be retried and sort by priority.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        List of retryable tasks sorted by priority (highest first)
-    """
-    retryable = [task for task in tasks if should_retry_task(task)]
-    return sorted(retryable, key=lambda t: t.priority, reverse=True)
+    """Filter tasks that can be retried and sort by priority"""
+    return filter_tasks(tasks, should_retry_task)
 
 
 def get_planned_tasks(tasks: List[ExploitTask]) -> List[ExploitTask]:
-    """
-    Filter tasks in PLANNED state and sort by priority.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        List of planned tasks sorted by priority (highest first)
-    """
-    planned = [task for task in tasks if task.state == TaskState.PLANNED]
-    return sorted(planned, key=lambda t: t.priority, reverse=True)
+    """Filter tasks in PLANNED state and sort by priority"""
+    return filter_tasks(tasks, lambda t: t.state == TaskState.PLANNED)
 
 
 def get_next_task(tasks: List[ExploitTask]) -> Optional[ExploitTask]:
-    """
-    Get the next task to execute based on priority.
-
-    Prioritizes PLANNED tasks first, then retryable FAILED tasks.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        Highest priority task ready for execution, or None if no tasks available
-    """
-    # First, try to get a PLANNED task
+    """Get the next task to execute (PLANNED first, then retryable FAILED tasks)"""
     planned = get_planned_tasks(tasks)
     if planned:
-        return planned[0]  # Return highest priority planned task
+        return planned[0]
 
-    # Otherwise, try to get a retryable FAILED task
     retryable = get_retryable_tasks(tasks)
-    if retryable:
-        return retryable[0]  # Return highest priority retryable task
-
-    # No tasks available
-    return None
+    return retryable[0] if retryable else None
 
 
-def group_tasks_by_host(tasks: List[ExploitTask]) -> Dict[str, List[ExploitTask]]:
-    """
-    Group exploit tasks by host IP.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        Dictionary keyed by host_ip with list of tasks per host
-        Each host's tasks are sorted by priority (descending)
-    """
-    groups: Dict[str, List[ExploitTask]] = {}
-
+def group_tasks_by_attribute(tasks: List[ExploitTask],
+                             key_func: Callable[[ExploitTask], Any]) -> Dict[Any, List[ExploitTask]]:
+    """Generic task grouping function with priority sorting"""
+    groups: Dict[Any, List[ExploitTask]] = {}
     for task in tasks:
-        host_ip = task.config.get('host_ip', 'unknown')
-
-        if host_ip not in groups:
-            groups[host_ip] = []
-
-        groups[host_ip].append(task)
-
-    # Sort within each group by priority
-    for host_ip in groups:
-        groups[host_ip].sort(key=lambda t: t.priority, reverse=True)
-
-    return groups
-
-
-def group_tasks_by_service(tasks: List[ExploitTask]) -> Dict[Tuple[str, str], List[ExploitTask]]:
-    """
-    Group exploit tasks by (host_ip, service) tuple.
-
-    Useful for targeting same services across multiple hosts or
-    multiple vulnerabilities in the same service on one host.
-
-    Args:
-        tasks: List of ExploitTask objects
-
-    Returns:
-        Dictionary keyed by (host_ip, service) tuple with list of tasks
-        Each group's tasks are sorted by priority (descending)
-    """
-    groups: Dict[Tuple[str, str], List[ExploitTask]] = {}
-
-    for task in tasks:
-        host_ip = task.config.get('host_ip', 'unknown')
-        service = task.config.get('service', 'unknown')
-        key = (host_ip, service)
-
+        key = key_func(task)
         if key not in groups:
             groups[key] = []
-
         groups[key].append(task)
 
     # Sort within each group by priority
@@ -378,134 +202,130 @@ def group_tasks_by_service(tasks: List[ExploitTask]) -> Dict[Tuple[str, str], Li
     return groups
 
 
-def generate_task_manifest(tasks: List[ExploitTask], 
-                          output_path: Path = Path("tasks_manifest.json")) -> None:
-    """
-    Generate JSON manifest of all exploit tasks.
-    
-    Manifest includes:
-    - Summary statistics
-    - Grouped tasks by host
-    - Full task details
-    
-    Args:
-        tasks: List of ExploitTask objects
-        output_path: Path to write manifest JSON
-    """
-    # Group by host
-    host_groups = group_tasks_by_host(tasks)
-    
-    # Calculate statistics
-    total_tasks = len(tasks)
-    total_hosts = len(host_groups)
-    
+def group_tasks_by_host(tasks: List[ExploitTask]) -> Dict[str, List[ExploitTask]]:
+    """Group exploit tasks by host IP"""
+    return group_tasks_by_attribute(tasks, lambda t: t.config.get('host_ip', 'unknown'))
+
+
+def group_tasks_by_service(tasks: List[ExploitTask]) -> Dict[Tuple[str, str], List[ExploitTask]]:
+    """Group exploit tasks by (host_ip, service) tuple"""
+    return group_tasks_by_attribute(
+        tasks,
+        lambda t: (t.config.get('host_ip', 'unknown'), t.config.get('service', 'unknown'))
+    )
+
+
+def _compute_statistics(tasks: List[ExploitTask]) -> Dict[str, Any]:
+    """Compute task statistics (unified helper)"""
+    if not tasks:
+        return {
+            'total': 0,
+            'state_counts': {},
+            'avg_risk': 0.0,
+            'max_risk': 0.0,
+            'min_risk': 0.0
+        }
+
     risk_scores = [t.risk_score for t in tasks]
-    avg_risk = sum(risk_scores) / len(risk_scores) if risk_scores else 0.0
-    max_risk = max(risk_scores) if risk_scores else 0.0
-    
     state_counts = {}
     for task in tasks:
         state_counts[task.state.value] = state_counts.get(task.state.value, 0) + 1
-    
-    # Build manifest structure
+
+    return {
+        'total': len(tasks),
+        'state_counts': state_counts,
+        'avg_risk': round(sum(risk_scores) / len(risk_scores), 2),
+        'max_risk': round(max(risk_scores), 2),
+        'min_risk': round(min(risk_scores), 2)
+    }
+
+
+def generate_task_manifest(tasks: List[ExploitTask],
+                          output_path: Path = Path("tasks_manifest.json")) -> None:
+    """Generate JSON manifest of all exploit tasks"""
+    host_groups = group_tasks_by_host(tasks)
+    stats = _compute_statistics(tasks)
+
     manifest = {
         "metadata": {
             "generated_at": datetime.now().isoformat(),
-            "total_tasks": total_tasks,
-            "total_hosts": total_hosts,
-            "avg_risk_score": round(avg_risk, 2),
-            "max_risk_score": round(max_risk, 2),
-            "state_distribution": state_counts
+            "total_tasks": stats['total'],
+            "total_hosts": len(host_groups),
+            "avg_risk_score": stats['avg_risk'],
+            "max_risk_score": stats['max_risk'],
+            "state_distribution": stats['state_counts']
         },
-        "hosts": [],
+        "hosts": [
+            {
+                "host_ip": host_ip,
+                "task_count": len(host_tasks),
+                "total_risk_score": round(sum(t.risk_score for t in host_tasks), 2),
+                "max_risk_score": round(max(t.risk_score for t in host_tasks), 2),
+                "task_ids": [t.task_id for t in host_tasks]
+            }
+            for host_ip, host_tasks in sorted(
+                host_groups.items(),
+                key=lambda x: sum(t.risk_score for t in x[1]),
+                reverse=True
+            )
+        ],
         "tasks": [task.to_dict() for task in tasks]
     }
-    
-    # Add per-host summaries
-    for host_ip, host_tasks in sorted(host_groups.items(), 
-                                     key=lambda x: sum(t.risk_score for t in x[1]),
-                                     reverse=True):
-        host_risk_scores = [t.risk_score for t in host_tasks]
-        manifest["hosts"].append({
-            "host_ip": host_ip,
-            "task_count": len(host_tasks),
-            "total_risk_score": round(sum(host_risk_scores), 2),
-            "max_risk_score": round(max(host_risk_scores), 2),
-            "task_ids": [t.task_id for t in host_tasks]
-        })
-    
-    # Write to file
+
     with open(output_path, 'w') as f:
         json.dump(manifest, f, indent=2)
-    
+
     print(f"[*] Task manifest written to: {output_path}")
 
 
 def load_task_manifest(manifest_path: Path) -> List[ExploitTask]:
-    """
-    Load ExploitTask objects from manifest JSON.
-    
-    Args:
-        manifest_path: Path to manifest file
-        
-    Returns:
-        List of ExploitTask objects
-    """
+    """Load ExploitTask objects from manifest JSON"""
     if not manifest_path.exists():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
-    
+
     with open(manifest_path, 'r') as f:
         manifest = json.load(f)
-    
-    tasks = [ExploitTask.from_dict(task_dict) for task_dict in manifest['tasks']]
-    return tasks
+
+    return [ExploitTask.from_dict(task_dict) for task_dict in manifest['tasks']]
 
 
 def print_task_summary(tasks: List[ExploitTask]) -> None:
-    """
-    Print human-readable summary of tasks.
-    
-    Args:
-        tasks: List of ExploitTask objects
-    """
+    """Print human-readable summary of tasks"""
     print("\n" + "=" * 70)
     print("EXPLOIT TASK SUMMARY")
     print("=" * 70)
     print(f"Total Tasks:     {len(tasks)}")
-    
+
     if not tasks:
         print("=" * 70 + "\n")
         return
-    
+
+    stats = _compute_statistics(tasks)
+
     # State distribution
-    state_counts = {}
-    for task in tasks:
-        state_counts[task.state.value] = state_counts.get(task.state.value, 0) + 1
-    
     print("\nState Distribution:")
-    for state, count in sorted(state_counts.items()):
+    for state, count in sorted(stats['state_counts'].items()):
         print(f"  {state:12s}: {count}")
-    
+
     # Risk statistics
-    risk_scores = [t.risk_score for t in tasks]
     print(f"\nRisk Scores:")
-    print(f"  Average:  {sum(risk_scores) / len(risk_scores):.2f}")
-    print(f"  Maximum:  {max(risk_scores):.2f}")
-    print(f"  Minimum:  {min(risk_scores):.2f}")
-    
+    print(f"  Average:  {stats['avg_risk']:.2f}")
+    print(f"  Maximum:  {stats['max_risk']:.2f}")
+    print(f"  Minimum:  {stats['min_risk']:.2f}")
+
     # Host distribution
     host_groups = group_tasks_by_host(tasks)
     print(f"\nHost Distribution:")
     print(f"  Total Hosts: {len(host_groups)}")
     print(f"  Avg Tasks/Host: {len(tasks) / len(host_groups):.1f}")
-    
+
     # Top 5 highest risk tasks
     top_tasks = sorted(tasks, key=lambda t: t.risk_score, reverse=True)[:5]
     print(f"\nTop 5 Highest Risk Tasks:")
     for i, task in enumerate(top_tasks, 1):
         title = task.config.get('title', 'Unknown')[:50]
         print(f"  {i}. [{task.risk_score:5.2f}] {task.target:20s} - {title}")
-    
+
     print("=" * 70 + "\n")
 
 
@@ -513,114 +333,70 @@ def print_task_summary(tasks: List[ExploitTask]) -> None:
 # Integration Test / Demo
 # ============================================================================
 
-def test_risk_scoring():
-    """Test risk score calculation."""
+def _run_tests():
+    """Combined test suite"""
     print("[*] Testing risk score calculation\n")
-    
+
     test_findings = [
-        {
-            'cvss': 9.8,
-            'attack_vector': 'Network',
-            'automation_candidate': True,
-            'title': 'Remote Code Execution'
-        },
-        {
-            'cvss': 7.5,
-            'attack_vector': 'Adjacent',
-            'automation_candidate': True,
-            'title': 'Adjacent Network Vuln'
-        },
-        {
-            'cvss': 8.4,
-            'attack_vector': 'Local',
-            'automation_candidate': False,
-            'title': 'Local Privilege Escalation'
-        }
+        {'cvss': 9.8, 'attack_vector': 'Network', 'automation_candidate': True, 'title': 'Remote Code Execution'},
+        {'cvss': 7.5, 'attack_vector': 'Adjacent', 'automation_candidate': True, 'title': 'Adjacent Network Vuln'},
+        {'cvss': 8.4, 'attack_vector': 'Local', 'automation_candidate': False, 'title': 'Local Privilege Escalation'}
     ]
-    
+
     for finding in test_findings:
         score = compute_risk_score(finding)
         print(f"Title: {finding['title']}")
-        print(f"  CVSS: {finding['cvss']}, Vector: {finding['attack_vector']}, "
-              f"Auto: {finding['automation_candidate']}")
+        print(f"  CVSS: {finding['cvss']}, Vector: {finding['attack_vector']}, Auto: {finding['automation_candidate']}")
         print(f"  Risk Score: {score}\n")
 
-
-def test_task_creation():
-    """Test task creation and grouping."""
     print("[*] Testing task creation and management\n")
-    
+
     # Sample findings
     sample_findings = [
         {
-            'finding_id': 'abc123',
-            'host_ip': '192.168.1.100',
-            'port': 80,
-            'service': 'http',
-            'cvss': 9.8,
-            'cve': 'CVE-2021-44228',
-            'severity_bucket': 'Critical',
-            'attack_vector': 'Network',
-            'vuln_component': 'Log4j 2.14.1',
-            'automation_candidate': True,
-            'title': 'Log4Shell RCE'
+            'finding_id': 'abc123', 'host_ip': '192.168.1.100', 'port': 80, 'service': 'http',
+            'cvss': 9.8, 'cve': 'CVE-2021-44228', 'severity_bucket': 'Critical',
+            'attack_vector': 'Network', 'vuln_component': 'Log4j 2.14.1',
+            'automation_candidate': True, 'title': 'Log4Shell RCE'
         },
         {
-            'finding_id': 'def456',
-            'host_ip': '192.168.1.100',
-            'port': 445,
-            'service': 'microsoft-ds',
-            'cvss': 9.8,
-            'cve': 'MS17-010',
-            'severity_bucket': 'Critical',
-            'attack_vector': 'Network',
-            'vuln_component': 'SMBv1',
-            'automation_candidate': True,
-            'title': 'EternalBlue'
+            'finding_id': 'def456', 'host_ip': '192.168.1.100', 'port': 445, 'service': 'microsoft-ds',
+            'cvss': 9.8, 'cve': 'MS17-010', 'severity_bucket': 'Critical',
+            'attack_vector': 'Network', 'vuln_component': 'SMBv1',
+            'automation_candidate': True, 'title': 'EternalBlue'
         },
         {
-            'finding_id': 'ghi789',
-            'host_ip': '192.168.1.101',
-            'port': 22,
-            'service': 'ssh',
-            'cvss': 5.3,
-            'severity_bucket': 'Medium',
-            'attack_vector': 'Network',
-            'vuln_component': 'OpenSSH 7.4',
-            'automation_candidate': True,
+            'finding_id': 'ghi789', 'host_ip': '192.168.1.101', 'port': 22, 'service': 'ssh',
+            'cvss': 5.3, 'severity_bucket': 'Medium', 'attack_vector': 'Network',
+            'vuln_component': 'OpenSSH 7.4', 'automation_candidate': True,
             'title': 'SSH User Enumeration'
         }
     ]
-    
-    # Create tasks
+
     tasks = initialize_tasks(sample_findings)
-    
     print(f"Created {len(tasks)} tasks")
     print_task_summary(tasks)
-    
+
     # Test grouping
     host_groups = group_tasks_by_host(tasks)
     print(f"Grouped into {len(host_groups)} hosts:")
     for host_ip, host_tasks in host_groups.items():
         print(f"  {host_ip}: {len(host_tasks)} tasks")
     print()
-    
+
     # Generate manifest
     manifest_path = Path("test_tasks_manifest.json")
     generate_task_manifest(tasks, manifest_path)
     print(f"Manifest written to: {manifest_path}\n")
-    
-    # Test state updates
+
+    # Test state transitions
     print("[*] Testing state transitions")
     task = tasks[0]
     print(f"Initial state: {task.state.value}")
-    
     task.update_state(TaskState.EXECUTING)
     print(f"After EXECUTING: {task.state.value}")
-    
     task.update_state(TaskState.SUCCEEDED)
     print(f"After SUCCEEDED: {task.state.value}")
-    
     print(f"Timestamps: {task.timestamps}")
     print()
 
@@ -630,10 +406,9 @@ if __name__ == "__main__":
     print("PHASE 4 TASK MANAGEMENT TEST SUITE")
     print("=" * 70)
     print()
-    
+
     try:
-        test_risk_scoring()
-        test_task_creation()
+        _run_tests()
         print("[+] All tests completed successfully!")
     except Exception as e:
         print(f"[ERROR] Test failed: {e}")
