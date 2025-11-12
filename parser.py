@@ -91,53 +91,49 @@ class VAFinding:
         self.finding_id = hashlib.sha1(id_string.encode('utf-8')).hexdigest()
 
 
-def _safe_get_text(element: Optional[ET.Element], default: str = "") -> str:
-    """Safely extract text from an XML element, returning default if None or empty."""
-    if element is None:
-        return default
-    text = element.text
-    return text.strip() if text else default
+def _safe_extract(element_or_value, target_type='text', default=None):
+    """
+    Universal safe extraction/conversion function.
 
+    Args:
+        element_or_value: XML Element or string value
+        target_type: 'text', 'float', or 'int'
+        default: Default value if conversion fails
 
-def _safe_get_float(element: Optional[ET.Element]) -> Optional[float]:
-    """Safely convert element text to float, returning None if invalid."""
-    if element is None:
-        return None
+    Returns:
+        Converted value or default
+    """
+    if element_or_value is None:
+        return default if default is not None else ("" if target_type == 'text' else (0 if target_type == 'int' else None))
+
+    # Get text from Element or use value directly
+    value = element_or_value.text if hasattr(element_or_value, 'text') else element_or_value
+
+    if not value:
+        return default if default is not None else ("" if target_type == 'text' else (0 if target_type == 'int' else None))
+
     try:
-        return float(element.text)
+        if target_type == 'text':
+            return str(value).strip()
+        elif target_type == 'int':
+            return int(value)
+        elif target_type == 'float':
+            return float(value)
     except (ValueError, TypeError, AttributeError):
-        return None
+        return default if default is not None else (0 if target_type in ('int', 'float') else "")
 
-
-def _safe_get_int(value: str, default: int = 0) -> int:
-    """Safely convert string to int, returning default if invalid."""
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return default
+    return value
 
 
 def _extract_host_properties(host_properties: Optional[ET.Element]) -> dict[str, str]:
-    """
-    Extract host metadata from HostProperties element.
-    
-    Returns:
-        Dictionary with keys: host-ip, hostname, operating-system
-    """
-    props = {
-        "host-ip": "",
-        "hostname": "",
-        "operating-system": ""
-    }
-    
+    """Extract host metadata from HostProperties element."""
+    props = {"host-ip": "", "hostname": "", "operating-system": ""}
     if host_properties is None:
         return props
-    
     for tag in host_properties.findall("tag"):
         name = tag.get("name", "")
         if name in props:
-            props[name] = _safe_get_text(tag)
-    
+            props[name] = _safe_extract(tag, 'text')
     return props
 
 
@@ -181,30 +177,28 @@ def parse_nessus_xml(xml_path: str) -> list[VAFinding]:
         
         # Iterate through each vulnerability finding for this host
         for item in report_host.findall("ReportItem"):
-            # Extract port/protocol/service from attributes
-            port = _safe_get_int(item.get("port", "0"))
+            # Extract attributes and metadata
+            port = _safe_extract(item.get("port", "0"), 'int')
             protocol = item.get("protocol", "")
             service = item.get("svc_name", "")
-            
-            # Extract plugin metadata
             plugin_id = item.get("pluginID", "")
             plugin_name = item.get("pluginName", "")
             plugin_family = item.get("pluginFamily", "")
-            
+
             # Extract vulnerability details
-            risk_factor = _safe_get_text(item.find("risk_factor"), "None")
-            description = _safe_get_text(item.find("description"))
-            solution = _safe_get_text(item.find("solution"))
-            plugin_output = _safe_get_text(item.find("plugin_output"))
-            
+            risk_factor = _safe_extract(item.find("risk_factor"), 'text', "None")
+            description = _safe_extract(item.find("description"), 'text')
+            solution = _safe_extract(item.find("solution"), 'text')
+            plugin_output = _safe_extract(item.find("plugin_output"), 'text')
+
             # Extract CVSS scores (prefer v3 over v2)
-            cvss3 = _safe_get_float(item.find("cvss3_base_score"))
-            cvss2 = _safe_get_float(item.find("cvss_base_score"))
+            cvss3 = _safe_extract(item.find("cvss3_base_score"), 'float')
+            cvss2 = _safe_extract(item.find("cvss_base_score"), 'float')
             cvss = cvss3 if cvss3 is not None else cvss2
-            
+
             # Extract CVE (may be multiple, join with commas)
             cve_elements = item.findall("cve")
-            cve = ", ".join(_safe_get_text(c) for c in cve_elements) if cve_elements else None
+            cve = ", ".join(_safe_extract(c, 'text') for c in cve_elements) if cve_elements else None
             
             # Create normalized finding
             finding = VAFinding(
@@ -266,69 +260,55 @@ def parse_csv(csv_path: str) -> list[VAFinding]:
         for row_num, row in enumerate(reader, start=2):  # Start at 2 (1 is header)
             # Normalize all keys in row
             row = {k.lower().strip(): v.strip() if v else "" for k, v in row.items()}
-            
-            # Map flexible column names to standard fields
-            def get_field(primary: str, *aliases: str) -> str:
-                """Get field value trying primary name first, then aliases."""
-                if primary in row and row[primary]:
-                    return row[primary]
-                for alias in aliases:
-                    if alias in row and row[alias]:
-                        return row[alias]
-                return ""
-            
-            # Extract fields with flexible column mapping
-            host_ip = get_field('host_ip', 'ip', 'host', 'target')
-            hostname = get_field('hostname', 'host_name', 'fqdn', 'dns_name')
-            os = get_field('os', 'operating_system', 'os_name')
-            port_str = get_field('port', 'port_number')
-            protocol = get_field('protocol', 'proto').lower() or "tcp"
-            service = get_field('service', 'service_name', 'svc')
-            severity = get_field('severity', 'severity_text', 'risk', 'risk_level')
-            cvss_str = get_field('cvss', 'cvss_score', 'cvss_base_score')
-            cve = get_field('cve', 'cve_id', 'cve_ids')
-            title = get_field('title', 'name', 'vulnerability', 'vuln_name', 'plugin_name')
-            description = get_field('description', 'desc', 'synopsis', 'summary')
-            remediation = get_field('remediation', 'solution', 'fix', 'recommendation')
-            evidence = get_field('evidence', 'plugin_output', 'output', 'proof')
-            plugin_id = get_field('plugin_id', 'pluginid', 'id')
-            plugin_family = get_field('plugin_family', 'family', 'category')
-            
+
+            # Field mapping with aliases
+            field_map = {
+                'host_ip': ['host_ip', 'ip', 'host', 'target'],
+                'hostname': ['hostname', 'host_name', 'fqdn', 'dns_name'],
+                'os': ['os', 'operating_system', 'os_name'],
+                'port': ['port', 'port_number'],
+                'protocol': ['protocol', 'proto'],
+                'service': ['service', 'service_name', 'svc'],
+                'severity': ['severity', 'severity_text', 'risk', 'risk_level'],
+                'cvss': ['cvss', 'cvss_score', 'cvss_base_score'],
+                'cve': ['cve', 'cve_id', 'cve_ids'],
+                'title': ['title', 'name', 'vulnerability', 'vuln_name', 'plugin_name'],
+                'description': ['description', 'desc', 'synopsis', 'summary'],
+                'remediation': ['remediation', 'solution', 'fix', 'recommendation'],
+                'evidence': ['evidence', 'plugin_output', 'output', 'proof'],
+                'plugin_id': ['plugin_id', 'pluginid', 'id'],
+                'plugin_family': ['plugin_family', 'family', 'category']
+            }
+
+            # Extract fields using aliases
+            fields = {k: next((row[alias] for alias in aliases if row.get(alias)), "") for k, aliases in field_map.items()}
+
             # Validate required fields
-            if not host_ip:
-                print(f"[WARNING] Row {row_num}: Missing host_ip, skipping", file=sys.stderr)
+            if not fields['host_ip'] or not fields['title']:
+                print(f"[WARNING] Row {row_num}: Missing required field, skipping", file=sys.stderr)
                 continue
-            
-            if not title:
-                print(f"[WARNING] Row {row_num}: Missing title, skipping", file=sys.stderr)
-                continue
-            
+
             # Parse numeric fields
-            port = _safe_get_int(port_str, default=0)
-            cvss = None
-            if cvss_str:
-                try:
-                    cvss = float(cvss_str)
-                except ValueError:
-                    pass
+            port = _safe_extract(fields['port'], 'int', 0)
+            cvss = _safe_extract(fields['cvss'], 'float') if fields['cvss'] else None
             
             # Create finding
             finding = VAFinding(
-                host_ip=host_ip,
-                hostname=hostname or host_ip,
-                os=os or "Unknown",
+                host_ip=fields['host_ip'],
+                hostname=fields['hostname'] or fields['host_ip'],
+                os=fields['os'] or "Unknown",
                 port=port,
-                protocol=protocol,
-                service=service or "unknown",
-                severity_text=severity or "None",
+                protocol=fields['protocol'].lower() or "tcp",
+                service=fields['service'] or "unknown",
+                severity_text=fields['severity'] or "None",
                 cvss=cvss,
-                cve=cve or None,
-                title=title,
-                description=description or "No description provided",
-                evidence=evidence or "N/A",
-                remediation=remediation or "No remediation provided",
-                raw_plugin_id=plugin_id or "unknown",
-                raw_plugin_family=plugin_family or "unknown"
+                cve=fields['cve'] or None,
+                title=fields['title'],
+                description=fields['description'] or "No description provided",
+                evidence=fields['evidence'] or "N/A",
+                remediation=fields['remediation'] or "No remediation provided",
+                raw_plugin_id=fields['plugin_id'] or "unknown",
+                raw_plugin_family=fields['plugin_family'] or "unknown"
             )
             
             findings.append(finding)
@@ -337,76 +317,40 @@ def parse_csv(csv_path: str) -> list[VAFinding]:
 
 
 def validate_finding(finding: VAFinding) -> Tuple[bool, List[str]]:
-    """
-    Validate a VAFinding against expected schema and constraints.
-
-    Validation checks:
-    - Required fields are non-empty
-    - Data types are correct
-    - Values are within valid ranges
-    - Format constraints (e.g., IP addresses, CVE format)
-
-    Args:
-        finding: VAFinding object to validate
-
-    Returns:
-        Tuple of (is_valid, list_of_errors)
-    """
+    """Validate a VAFinding against expected schema and constraints."""
+    import re
     errors = []
 
     # Required string fields must not be empty
-    required_str_fields = ['host_ip', 'title', 'severity_text']
-    for field in required_str_fields:
+    for field in ['host_ip', 'title', 'severity_text']:
         value = getattr(finding, field, None)
         if not value or not isinstance(value, str) or not value.strip():
             errors.append(f"Required field '{field}' is missing or empty")
 
-    # Port must be valid range
-    if finding.port is not None:
-        if not isinstance(finding.port, int):
-            errors.append(f"Port must be integer, got {type(finding.port)}")
-        elif not (0 <= finding.port <= 65535):
-            errors.append(f"Port {finding.port} out of valid range (0-65535)")
+    # Port range validation
+    if finding.port is not None and (not isinstance(finding.port, int) or not (0 <= finding.port <= 65535)):
+        errors.append(f"Port must be integer in range 0-65535, got {finding.port}")
 
-    # Protocol must be valid
-    if finding.protocol:
-        valid_protocols = ['tcp', 'udp', 'icmp', 'sctp', 'unknown']
-        if finding.protocol.lower() not in valid_protocols:
-            errors.append(f"Invalid protocol '{finding.protocol}', expected one of {valid_protocols}")
+    # Protocol validation
+    valid_protocols = ['tcp', 'udp', 'icmp', 'sctp', 'unknown']
+    if finding.protocol and finding.protocol.lower() not in valid_protocols:
+        errors.append(f"Invalid protocol '{finding.protocol}', expected one of {valid_protocols}")
 
-    # Severity must be valid
-    if finding.severity_text:
-        valid_severities = ['Critical', 'High', 'Medium', 'Low', 'None', 'Info']
-        if finding.severity_text not in valid_severities:
-            errors.append(f"Invalid severity '{finding.severity_text}', expected one of {valid_severities}")
+    # Severity validation
+    valid_severities = ['Critical', 'High', 'Medium', 'Low', 'None', 'Info']
+    if finding.severity_text and finding.severity_text not in valid_severities:
+        errors.append(f"Invalid severity '{finding.severity_text}', expected one of {valid_severities}")
 
-    # CVSS score must be in valid range
-    if finding.cvss is not None:
-        if not isinstance(finding.cvss, (int, float)):
-            errors.append(f"CVSS must be numeric, got {type(finding.cvss)}")
-        elif not (0.0 <= finding.cvss <= 10.0):
-            errors.append(f"CVSS score {finding.cvss} out of valid range (0.0-10.0)")
+    # CVSS range validation
+    if finding.cvss is not None and (not isinstance(finding.cvss, (int, float)) or not (0.0 <= finding.cvss <= 10.0)):
+        errors.append(f"CVSS must be numeric in range 0.0-10.0, got {finding.cvss}")
 
-    # CVE format validation (if present)
+    # CVE format validation
     if finding.cve and finding.cve.strip():
-        import re
-        # CVE format: CVE-YYYY-NNNN+ (where YYYY is year, NNNN+ is 4+ digits)
         cve_pattern = r'CVE-\d{4}-\d{4,}'
-        if not re.match(cve_pattern, finding.cve):
-            # Could be multiple CVEs separated by commas
-            cves = [c.strip() for c in finding.cve.split(',')]
-            invalid_cves = [c for c in cves if not re.match(cve_pattern, c)]
-            if invalid_cves:
-                errors.append(f"Invalid CVE format: {', '.join(invalid_cves)}")
-
-    # IP address format validation (basic check)
-    if finding.host_ip:
-        import re
-        # Simple IPv4 pattern (basic validation)
-        ipv4_pattern = r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$'
-        if not re.match(ipv4_pattern, finding.host_ip):
-            # Could be IPv6 or hostname - just warn, don't fail
-            pass  # Allow hostnames and IPv6
+        invalid_cves = [c.strip() for c in finding.cve.split(',') if not re.match(cve_pattern, c.strip())]
+        if invalid_cves:
+            errors.append(f"Invalid CVE format: {', '.join(invalid_cves)}")
 
     return (len(errors) == 0, errors)
 
@@ -460,69 +404,29 @@ def validate_findings_batch(findings: List[VAFinding], fail_on_invalid: bool = F
 
 
 def detect_format(file_path: str) -> str:
-    """
-    Detect file format by inspecting content (not just extension).
-
-    Detection logic:
-    1. Check for XML declaration or root elements (Nessus XML)
-    2. Check for CSV header patterns
-    3. Fallback to extension if content is ambiguous
-
-    Args:
-        file_path: Path to report file
-
-    Returns:
-        Format string: 'xml', 'csv', or 'unknown'
-    """
+    """Detect file format by inspecting content (not just extension)."""
     path = Path(file_path)
 
     try:
         # Read first 2KB for format detection
         with open(file_path, 'rb') as f:
-            header = f.read(2048)
+            header = f.read(2048).decode('utf-8', errors='ignore').strip().lower()
 
-        # Try to decode as UTF-8
-        try:
-            header_text = header.decode('utf-8', errors='ignore').strip()
-        except:
-            header_text = str(header, errors='ignore').strip()
-
-        # Check for XML (Nessus format)
-        if any(marker in header_text for marker in [
-            '<?xml', '<NessusClientData', '<ReportHost', '<Report '
-        ]):
+        # Check for XML markers
+        if any(marker in header for marker in ['<?xml', '<nessusclientdata', '<reporthost', '<report ']):
             return 'xml'
 
-        # Check for CSV format (look for common Nessus CSV headers)
-        header_lower = header_text.lower()
-        if any(marker in header_lower for marker in [
-            'plugin id,cve,cvss',
-            'host,port,protocol',
-            'risk,host,protocol',
-            'name,host,port'
-        ]):
-            # Additional check: does it have comma-separated values?
-            first_line = header_text.split('\n')[0] if '\n' in header_text else header_text
-            if ',' in first_line:
+        # Check for CSV markers
+        if any(marker in header for marker in ['plugin id,cve,cvss', 'host,port,protocol', 'risk,host,protocol', 'name,host,port']):
+            if ',' in header.split('\n')[0]:
                 return 'csv'
 
-        # Fallback to extension-based detection
-        suffix = path.suffix.lower()
-        if suffix in ['.xml', '.nessus']:
-            return 'xml'
-        elif suffix == '.csv':
-            return 'csv'
+    except Exception:
+        pass
 
-        return 'unknown'
-
-    except Exception as e:
-        # On error, fallback to extension
-        suffix = path.suffix.lower()
-        if suffix in ['.xml', '.nessus']:
-            return 'xml'
-        elif suffix == '.csv':
-            return 'csv'
-        return 'unknown'
+    # Fallback to extension
+    suffix = path.suffix.lower()
+    return 'xml' if suffix in ['.xml', '.nessus'] else ('csv' if suffix == '.csv' else 'unknown')
 
 
 def parse_report(file_path: str, deduplicate: bool = True, validate: bool = True) -> list[VAFinding]:
